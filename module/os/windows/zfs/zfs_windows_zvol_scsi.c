@@ -475,6 +475,9 @@ ScsiOpInquiry(
 	zvol_state_t *zv = NULL;
 
 	if (pHBAExt->bDontReport) {
+		dprintf("%s: pHBAExt = 0x%p has bDontReport set, NO_DEVICE "
+		    "for device %d:%d:%d\n", __func__, pHBAExt,
+		    pSrb->PathId, pSrb->TargetId, pSrb->Lun);
 		status = SRB_STATUS_NO_DEVICE;
 		goto out;
 	}
@@ -894,6 +897,11 @@ ScsiOpReportLuns(
 
 	pSrb->DataTransferLength = FIELD_OFFSET(LUN_LIST, Lun) +
 	    (GoodLunIdx * sizeof (pLunList->Lun[0]));
+
+	dprintf("%s: pHBAExt = 0x%p, bDontReport = %d, device %d:%d, "
+	    "LUNs found = %d, returned = %d\n", __func__, pHBAExt,
+	    pHBAExt->bDontReport, pSrb->PathId, pSrb->TargetId,
+	    totalLun, GoodLunIdx);
 
 	return (status);
 }
