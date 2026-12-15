@@ -649,7 +649,11 @@ vmem_freelist_insert_sort_by_time(vmem_t *vmp, vmem_seg_t *vsp)
 		// below we set p to n and update n.
 		ASSERT(n != NULL);
 		if (n == nextlist) {
-			dprintf("SPL: %s: at marker (%s)(steps: %u) "
+			// Verbose: fires thousands of times while the arenas
+			// fill at boot and floods the level-4 zfsin_trace
+			// session, which then drops other events.
+			TraceEvent(TRACE_VERBOSE,
+			    "SPL: %s: at marker (%s)(steps: %u) "
 			    "p->vs_start, end == %lu, %lu\n",
 			    __func__, vmp->vm_name, step,
 			    (uintptr_t)p->vs_start, (uintptr_t)p->vs_end);
