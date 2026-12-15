@@ -251,6 +251,69 @@ arg_parser(int argc, char **argv, std::string &flags,
 	return (0);
 }
 
+/*
+ * Trace buffers for the zfsin_trace session, the same as the DataCore WPP
+ * sessions (WppSessionData.cs). With the old 1 KB x 1 buffers (Windows
+ * raised them to 16), bursts such as a pool create dropped most events.
+ */
+#define	ZFSIN_TRACE_BUFFER_KB		8
+#define	ZFSIN_TRACE_MIN_BUFFERS		16
+#define	ZFSIN_TRACE_MAX_BUFFERS		64
+
+static const char ZFSIN_AUTOLOGGER_KEY[] =
+	"SYSTEM\\CurrentControlSet\\Control\\WMI\\Autologger\\zfsin_trace";
+
+/*
+ * Raise the buffers of an existing boot-time session to at least the
+ * values above. Only lower values are changed, so a session tuned higher
+ * by hand is left alone, and the log file name is never touched (the
+ * executive rotates it). Takes effect at the next boot.
+ */
+static void
+zfs_log_session_raise_buffers(void)
+{
+	static const struct {
+		const char *name;
+		DWORD min;
+	} values[] = {
+		{ "BufferSize", ZFSIN_TRACE_BUFFER_KB },
+		{ "MinimumBuffers", ZFSIN_TRACE_MIN_BUFFERS },
+		{ "MaximumBuffers", ZFSIN_TRACE_MAX_BUFFERS },
+	};
+	HKEY key;
+	LSTATUS status;
+
+	status = RegOpenKeyExA(HKEY_LOCAL_MACHINE, ZFSIN_AUTOLOGGER_KEY, 0,
+	    KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+	if (status != ERROR_SUCCESS) {
+		fprintf(stderr, "Cannot open HKLM\\%s to check the trace "
+		    "buffers (error %ld)\n", ZFSIN_AUTOLOGGER_KEY, status);
+		return;
+	}
+
+	for (size_t i = 0; i < sizeof (values) / sizeof (values[0]); i++) {
+		DWORD current = 0, type = 0, size = sizeof (current);
+
+		status = RegQueryValueExA(key, values[i].name, NULL, &type,
+		    (LPBYTE)&current, &size);
+		if (status == ERROR_SUCCESS && type == REG_DWORD &&
+		    current >= values[i].min)
+			continue;
+
+		status = RegSetValueExA(key, values[i].name, 0, REG_DWORD,
+		    (const BYTE *)&values[i].min, sizeof (values[i].min));
+		if (status == ERROR_SUCCESS)
+			fprintf(stderr, "Trace session %s: %s raised from %lu "
+			    "to %lu, applies at the next boot\n", LOGGER_SESSION,
+			    values[i].name, current, values[i].min);
+		else
+			fprintf(stderr, "Trace session %s: cannot set %s "
+			    "(error %ld)\n", LOGGER_SESSION, values[i].name,
+			    status);
+	}
+	RegCloseKey(key);
+}
+
 int
 zfs_log_session_create(int argc, char **argv)
 {
@@ -284,9 +347,11 @@ zfs_log_session_create(int argc, char **argv)
 		}
 
 		sprintf_s(command, "logman create trace %s -p {%s} %s %s"
-			" -nb 1 1 -bs 1 -mode Circular -max %d -o \"%s\" ",
+			" -nb %d %d -bs %d -mode Circular -max %d -o \"%s\" ",
 			LOGGER_SESSION, OPEN_ZFS_GUID, flags.c_str(),
-			levels.c_str(), size_in_mb, etl_file.c_str());
+			levels.c_str(), ZFSIN_TRACE_MIN_BUFFERS,
+			ZFSIN_TRACE_MAX_BUFFERS, ZFSIN_TRACE_BUFFER_KB,
+			size_in_mb, etl_file.c_str());
 
 		ret = system(command);
 		if (ret != 0)
@@ -297,9 +362,11 @@ zfs_log_session_create(int argc, char **argv)
 				"created\n", LOGGER_SESSION);
 
 		return (ret);
-	} else
+	} else {
 		fprintf(stderr, "Logman Session %s already exists\n",
 			LOGGER_SESSION);
+		zfs_log_session_raise_buffers();
+	}
 
 	return (0);
 }
