@@ -916,6 +916,7 @@ wzvol_WkRtn(__in PVOID pWkParms)
 	PHW_SRB_EXTENSION pSrbExt = (PHW_SRB_EXTENSION)pSrb->SrbExtension;
 	ULONGLONG startingSector = 0ULL, sectorOffset = 0ULL;
 	UCHAR status;
+	int error;
 	int flags = 0;
 	zvol_state_t *zv = NULL;
 
@@ -987,13 +988,24 @@ wzvol_WkRtn(__in PVOID pWkParms)
 
 	/* Call ZFS to read/write data */
 	if (ActionRead == pWkRtnParms->Action) {
-		status = zvol_os_read_zv(zv, &uio, flags);
+		error = zvol_os_read_zv(zv, &uio, flags);
 	} else {
-		status = zvol_os_write_zv(zv, &uio, flags);
+		error = zvol_os_write_zv(zv, &uio, flags);
 	}
 
-	if (status == 0)
+	// zvol_os_read_zv/zvol_os_write_zv return an errno, not an SRB
+	// status. Passing it through would report EIO (5) as
+	// SRB_STATUS_BUSY and make other errors undefined SRB statuses.
+	if (error == 0) {
 		status = SRB_STATUS_SUCCESS;
+	} else {
+		dprintf("%s:%d: %s failed for zvol %s, device %d:%d:%d, "
+		    "offset 0x%llX, length %u, error %d\n", __func__,
+		    __LINE__, ActionRead == pWkRtnParms->Action ? "read" :
+		    "write", zv->zv_name, pSrb->PathId, pSrb->TargetId,
+		    pSrb->Lun, sectorOffset, pSrb->DataTransferLength, error);
+		status = SRB_STATUS_ERROR;
+	}
 
 Done:
 	if (zv)
