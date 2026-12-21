@@ -101,6 +101,14 @@ spl_thread_create(
     /* Set absolute priority */
     KeSetPriorityThread((PKTHREAD)eThread, newPri);
 
+    /*
+     * Drop the reference taken above. Callers only use the returned
+     * pointer as an identity (like curthread), never to keep the thread
+     * object alive; holding the reference keeps every exited thread's
+     * ETHREAD in memory forever (SSV-27842).
+     */
+    ObDereferenceObject(eThread);
+
 #ifdef SPL_DEBUG_THREAD
     dprintf("Thread created with priority %d\n", newPri);
 #endif
