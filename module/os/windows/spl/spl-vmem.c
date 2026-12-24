@@ -678,7 +678,10 @@ vmem_freelist_insert_sort_by_time(vmem_t *vmp, vmem_seg_t *vsp)
 				n = (vmem_seg_t *)nextlist;
 				p = nextlist->vs_kprev;
 			}
-			dprintf("SPL: %s: walked out (%s)\n", __func__,
+			// Verbose: logged under vm_lock each time a walk
+			// reaches the step limit; spl_frag_walked_out counts it.
+			TraceEvent(TRACE_VERBOSE,
+			    "SPL: %s: walked out (%s)\n", __func__,
 			    vmp->vm_name);
 			// IOSleep(1);
 			atomic_inc_64(&spl_frag_walked_out);

@@ -781,8 +781,9 @@ wzvol_HwStartIo(
 		StorPortNotification(RequestComplete, pHBAExt, pSrb);
 	}
 
-	TraceEvent(TRACE_VERBOSE, "%s:%d: pSrb = 0x%p done, SrbStatus = 0x%x\n",
-	    __func__, __LINE__, pSrb, srbStatus);
+	TraceEvent(TRACE_VERBOSE, "%s:%d: pSrb = 0x%p %s, SrbStatus = 0x%x\n",
+	    __func__, __LINE__, pSrb,
+	    ResultDone == Result ? "done" : "queued", srbStatus);
 #endif
 	return (TRUE);
 }
