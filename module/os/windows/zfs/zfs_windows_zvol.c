@@ -155,7 +155,8 @@ wzvol_HwInitialize(__in pHW_HBA_EXT pHBAExt)
 {
 	UNREFERENCED_PARAMETER(pHBAExt);
 
-	dprintf("%s: entry\n", __func__);
+	dprintf("%s: pHBAExt = 0x%p, STOR_HBAExt = 0x%p, bDontReport = %d\n",
+	    __func__, pHBAExt, STOR_HBAExt, pHBAExt->bDontReport);
 	return (TRUE);
 }
 
@@ -205,6 +206,12 @@ wzvol_HwFindAdapter(
 		pHBAExt->bDontReport =
 		    !STOR_wzvolDriverInfo.wzvolRegInfo.bCombineVirtDisks;
 	}
+
+	dprintf("%s: pHBAExt = 0x%p, STOR_HBAExt = 0x%p, bDontReport = %d, "
+	    "bCombineVirtDisks = %d, adapters before = %d\n", __func__,
+	    pHBAExt, STOR_HBAExt, pHBAExt->bDontReport,
+	    STOR_wzvolDriverInfo.wzvolRegInfo.bCombineVirtDisks,
+	    STOR_wzvolDriverInfo.DrvInfoNbrMPHBAObj);
 
 	InitializeListHead(&pHBAExt->MPIOLunList);
 	InitializeListHead(&pHBAExt->LUList);
@@ -586,6 +593,8 @@ wzvol_HwResetBus(
 	UNREFERENCED_PARAMETER(pHBAExt);
 	UNREFERENCED_PARAMETER(BusId);
 
+	dprintf("%s: pHBAExt = 0x%p, BusId = %u\n", __func__, pHBAExt, BusId);
+
 	// To do: At some future point, it may be worthwhile to ensure
 	// that any SRBs being handled be completed at once. Practically
 	// speaking, however, it seems that the only SRBs that would not
@@ -604,6 +613,10 @@ wzvol_HandleRemoveDevice(
 	__in PSCSI_PNP_REQUEST_BLOCK pSrb)
 {
 	UNREFERENCED_PARAMETER(pHBAExt);
+
+	dprintf("%s: pHBAExt = 0x%p, device %d:%d:%d, SrbPnPFlags = 0x%x\n",
+	    __func__, pHBAExt, pSrb->PathId, pSrb->TargetId, pSrb->Lun,
+	    pSrb->SrbPnPFlags);
 
 	pSrb->SrbStatus = SRB_STATUS_BAD_FUNCTION;
 
@@ -639,7 +652,9 @@ wzvol_HwHandlePnP(
 	__in PSCSI_PNP_REQUEST_BLOCK pSrb)
 {
 	NTSTATUS status = STATUS_SUCCESS;
-	dprintf("%s: entry\n", __func__);
+	dprintf("%s: pHBAExt = 0x%p, PnPAction = %d, device %d:%d:%d, "
+	    "SrbPnPFlags = 0x%x\n", __func__, pHBAExt, pSrb->PnPAction,
+	    pSrb->PathId, pSrb->TargetId, pSrb->Lun, pSrb->SrbPnPFlags);
 
 #if 1
 	switch (pSrb->PnPAction) {
@@ -667,16 +682,16 @@ wzvol_HwStartIo(
 	__in pHW_HBA_EXT pHBAExt,
 	__in __out PSCSI_REQUEST_BLOCK pSrb)
 {
-	dprintf("%s: entry\n", __func__);
-
 #if 1
 	UCHAR srbStatus = SRB_STATUS_INVALID_REQUEST;
 	BOOLEAN bFlag;
 	NTSTATUS status;
 	UCHAR Result = ResultDone;
 
-	dprintf("MpHwStartIo:  SCSI Request Block = %!SRB!\n",
-	    pSrb);
+	// Per-I/O path: keep at TRACE_VERBOSE so level 4 traces stay small.
+	TraceEvent(TRACE_VERBOSE, "%s:%d: pSrb = 0x%p, Function = 0x%x, "
+	    "device %d:%d:%d\n", __func__, __LINE__, pSrb, pSrb->Function,
+	    pSrb->PathId, pSrb->TargetId, pSrb->Lun);
 
 	_InterlockedExchangeAdd((volatile LONG *)&pHBAExt->SRBsSeen, 1);
 
@@ -706,6 +721,9 @@ wzvol_HwStartIo(
 		KIRQL oldIrql;
 		PLIST_ENTRY pNextEntry;
 		PHW_SRB_EXTENSION pSrbExt;
+		dprintf("%s: reset Function = 0x%x, device %d:%d:%d\n",
+		    __func__, pSrb->Function, pSrb->PathId, pSrb->TargetId,
+		    pSrb->Lun);
 		KeAcquireSpinLock(&pHBAExt->pwzvolDrvObj->SrbExtLock, &oldIrql);
 		for (pNextEntry = pHBAExt->pwzvolDrvObj->ListSrbExt.Flink;
 		    pNextEntry != &pHBAExt->pwzvolDrvObj->ListSrbExt;
@@ -763,7 +781,9 @@ wzvol_HwStartIo(
 		StorPortNotification(RequestComplete, pHBAExt, pSrb);
 	}
 
-	dprintf("MpHwStartIo - OUT\n");
+	TraceEvent(TRACE_VERBOSE, "%s:%d: pSrb = 0x%p %s, SrbStatus = 0x%x\n",
+	    __func__, __LINE__, pSrb,
+	    ResultDone == Result ? "done" : "queued", srbStatus);
 #endif
 	return (TRUE);
 }
@@ -777,7 +797,9 @@ wzvol_HwAdapterControl(
 	PSCSI_SUPPORTED_CONTROL_TYPE_LIST pCtlTypList;
 	ULONG i;
 
-	dprintf("MpHwAdapterControl:  ControlType = %d\n", ControlType);
+	dprintf("MpHwAdapterControl: pHBAExt = 0x%p, ControlType = %d, "
+	    "STOR_HBAExt = 0x%p, bDontReport = %d\n", pHBAExt, ControlType,
+	    STOR_HBAExt, pHBAExt->bDontReport);
 
 	pHBAExt->AdapterState = ControlType;
 
@@ -849,7 +871,8 @@ wzvol_StopAdapter(__in pHW_HBA_EXT pHBAExt)
 	KIRQL SaveIrql;
 #endif
 
-	dprintf("%s: entry\n", __func__);
+	dprintf("%s: pHBAExt = 0x%p, STOR_HBAExt = 0x%p\n", __func__,
+	    pHBAExt, STOR_HBAExt);
 
 	// Clean up the "disk buffers."
 
@@ -1000,6 +1023,11 @@ wzvol_HwFreeAdapterResources(__in pHW_HBA_EXT pHBAExt)
 
 #endif
 
+	dprintf("%s: pHBAExt = 0x%p, STOR_HBAExt = 0x%p (%s), "
+	    "adapters left = %d\n", __func__, pHBAExt, STOR_HBAExt,
+	    STOR_HBAExt == pHBAExt ? "cleared" : "kept",
+	    pHBAExt->pwzvolDrvObj->DrvInfoNbrMPHBAObj);
+
 	if (STOR_HBAExt == pHBAExt)
 		STOR_HBAExt = NULL;
 }
@@ -1082,7 +1110,13 @@ wzvol_CompServReq(__in pHW_HBA_EXT pHBAExt)
 void
 wzvol_announce_buschange(void)
 {
-	dprintf("%s: \n", __func__);
-	if (STOR_HBAExt != NULL)
-		StorPortNotification(BusChangeDetected, STOR_HBAExt, 0);
+	pHW_HBA_EXT pHBAExt = STOR_HBAExt;
+
+	if (pHBAExt != NULL) {
+		dprintf("%s: pHBAExt = 0x%p\n", __func__, pHBAExt);
+		StorPortNotification(BusChangeDetected, pHBAExt, 0);
+	} else {
+		TraceEvent(TRACE_WARNING, "%s:%d: no adapter registered, "
+		    "bus change NOT announced\n", __func__, __LINE__);
+	}
 }

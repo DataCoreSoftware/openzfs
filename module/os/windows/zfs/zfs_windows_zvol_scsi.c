@@ -475,6 +475,9 @@ ScsiOpInquiry(
 	zvol_state_t *zv = NULL;
 
 	if (pHBAExt->bDontReport) {
+		dprintf("%s: pHBAExt = 0x%p has bDontReport set, NO_DEVICE "
+		    "for device %d:%d:%d\n", __func__, pHBAExt,
+		    pSrb->PathId, pSrb->TargetId, pSrb->Lun);
 		status = SRB_STATUS_NO_DEVICE;
 		goto out;
 	}
@@ -736,6 +739,34 @@ ScsiOpUnmap(
 	return (status);
 }
 
+/*
+ * Trace a failed read, write or unmap. Trace only: the SRB status for the
+ * failure is set by the caller, unchanged. The trace is limited per zvol
+ * (zvol_io_err_burst per second), so that a failing pool under load cannot
+ * flood the trace session and overwrite the adapter and PnP history. The
+ * next trace reports how many were skipped.
+ */
+static void
+wzvol_trace_io_failed(PSCSI_REQUEST_BLOCK pSrb, zvol_state_t *zv,
+    int action, int error, uint64_t offset, uint64_t length)
+{
+	struct zvol_state_os *zso = zv->zv_zso;
+
+	if (zfs_ratelimit(&zso->zso_io_err_rl)) {
+		uint64_t skipped = atomic_swap_64(&zso->zso_io_err_suppressed,
+		    0);
+		dprintf("%s:%d: %s failed for zvol %s, device %d:%d:%d, "
+		    "offset 0x%llX, length %llu, error %d (%llu earlier "
+		    "failures not traced)\n", __func__, __LINE__,
+		    ActionRead == action ? "read" :
+		    ActionWrite == action ? "write" : "unmap",
+		    zv->zv_name, pSrb->PathId, pSrb->TargetId, pSrb->Lun,
+		    offset, length, error, skipped);
+	} else {
+		atomic_inc_64(&zso->zso_io_err_suppressed);
+	}
+}
+
 UCHAR
 ScsiOpUnmap_impl(
 	__in pHW_HBA_EXT pHBAExt,
@@ -782,10 +813,15 @@ ScsiOpUnmap_impl(
 		ret = zvol_os_unmap(zv,
 		    BlockAddress * zv->zv_volblocksize,
 		    BlockCount * zv->zv_volblocksize);
-		if (ret != 0)
+		if (ret != 0) {
+			wzvol_trace_io_failed(pSrb, zv, ActionUnmap, ret,
+			    BlockAddress * zv->zv_volblocksize,
+			    (uint64_t)BlockCount * zv->zv_volblocksize);
 			break;
+		}
 	}
 
+	// Unchanged behaviour: the status mapping is tracked separately.
 	if (ret != 0)
 		return (SCSI_SENSE_ILLEGAL_REQUEST);
 
@@ -895,6 +931,11 @@ ScsiOpReportLuns(
 	pSrb->DataTransferLength = FIELD_OFFSET(LUN_LIST, Lun) +
 	    (GoodLunIdx * sizeof (pLunList->Lun[0]));
 
+	dprintf("%s: pHBAExt = 0x%p, bDontReport = %d, device %d:%d, "
+	    "LUNs found = %d, returned = %d\n", __func__, pHBAExt,
+	    pHBAExt->bDontReport, pSrb->PathId, pSrb->TargetId,
+	    totalLun, GoodLunIdx);
+
 	return (status);
 }
 
@@ -908,6 +949,7 @@ wzvol_WkRtn(__in PVOID pWkParms)
 	PHW_SRB_EXTENSION pSrbExt = (PHW_SRB_EXTENSION)pSrb->SrbExtension;
 	ULONGLONG startingSector = 0ULL, sectorOffset = 0ULL;
 	UCHAR status;
+	int error;
 	int flags = 0;
 	zvol_state_t *zv = NULL;
 
@@ -979,11 +1021,19 @@ wzvol_WkRtn(__in PVOID pWkParms)
 
 	/* Call ZFS to read/write data */
 	if (ActionRead == pWkRtnParms->Action) {
-		status = zvol_os_read_zv(zv, &uio, flags);
+		error = zvol_os_read_zv(zv, &uio, flags);
 	} else {
-		status = zvol_os_write_zv(zv, &uio, flags);
+		error = zvol_os_write_zv(zv, &uio, flags);
 	}
 
+	if (error != 0)
+		wzvol_trace_io_failed(pSrb, zv, pWkRtnParms->Action, error,
+		    sectorOffset, pSrb->DataTransferLength);
+
+	// Unchanged behaviour: the errno is passed through as the SRB status
+	// (EIO reads as SRB_STATUS_BUSY). The status mapping is tracked
+	// separately.
+	status = (UCHAR)error;
 	if (status == 0)
 		status = SRB_STATUS_SUCCESS;
 
