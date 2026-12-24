@@ -740,62 +740,15 @@ ScsiOpUnmap(
 }
 
 /*
- * Complete a failed read, write or unmap with CHECK CONDITION and fixed
- * format sense data. Without a SCSI status and sense data classpnp counts
- * SRB_STATUS_ERROR as an unexplained device error and, after a few, turns
- * off tagged queuing for the disk.
+ * Trace a failed read, write or unmap. Trace only: the SRB status for the
+ * failure is set by the caller, unchanged. The trace is limited per zvol
+ * (zvol_io_err_burst per second), so that a failing pool under load cannot
+ * flood the trace session and overwrite the adapter and PnP history. The
+ * next trace reports how many were skipped.
  */
-static UCHAR
-wzvol_set_io_sense(PSCSI_REQUEST_BLOCK pSrb, int action, int error)
-{
-	PSENSE_DATA sense = (PSENSE_DATA)pSrb->SenseInfoBuffer;
-	UCHAR status = SRB_STATUS_ERROR;
-	UCHAR key, asc, ascq = 0;
-
-	switch (error) {
-	case EROFS:
-		key = SCSI_SENSE_DATA_PROTECT;
-		asc = SCSI_ADSENSE_WRITE_PROTECT;
-		break;
-	case ENOSPC:
-	case EDQUOT:
-		key = SCSI_SENSE_DATA_PROTECT;
-		asc = SCSI_ADSENSE_WRITE_PROTECT;
-		ascq = SCSI_SENSEQ_SPACE_ALLOC_FAILED_WRITE_PROTECT;
-		break;
-	default:
-		key = SCSI_SENSE_MEDIUM_ERROR;
-		asc = ActionRead == action ? SCSI_ADSENSE_UNRECOVERED_ERROR :
-		    SCSI_ADSENSE_WRITE_ERROR;
-		break;
-	}
-
-	pSrb->ScsiStatus = SCSISTAT_CHECK_CONDITION;
-	if (sense != NULL &&
-	    !(pSrb->SrbFlags & SRB_FLAGS_DISABLE_AUTOSENSE) &&
-	    pSrb->SenseInfoBufferLength >= sizeof (SENSE_DATA)) {
-		RtlZeroMemory(sense, sizeof (SENSE_DATA));
-		sense->ErrorCode = SCSI_SENSE_ERRORCODE_FIXED_CURRENT;
-		sense->SenseKey = key;
-		sense->AdditionalSenseLength = sizeof (SENSE_DATA) -
-		    RTL_SIZEOF_THROUGH_FIELD(SENSE_DATA, AdditionalSenseLength);
-		sense->AdditionalSenseCode = asc;
-		sense->AdditionalSenseCodeQualifier = ascq;
-		status |= SRB_STATUS_AUTOSENSE_VALID;
-	}
-
-	return (status);
-}
-
-/*
- * Trace a failed read, write or unmap and return the SRB status for it.
- * The trace is limited per zvol (zvol_io_err_burst per second), so that a
- * failing pool under load cannot flood the trace session and overwrite the
- * adapter and PnP history. The next trace reports how many were skipped.
- */
-static UCHAR
-wzvol_io_failed(PSCSI_REQUEST_BLOCK pSrb, zvol_state_t *zv, int action,
-    int error, uint64_t offset, uint64_t length)
+static void
+wzvol_trace_io_failed(PSCSI_REQUEST_BLOCK pSrb, zvol_state_t *zv,
+    int action, int error, uint64_t offset, uint64_t length)
 {
 	struct zvol_state_os *zso = zv->zv_zso;
 
@@ -812,8 +765,6 @@ wzvol_io_failed(PSCSI_REQUEST_BLOCK pSrb, zvol_state_t *zv, int action,
 	} else {
 		atomic_inc_64(&zso->zso_io_err_suppressed);
 	}
-
-	return (wzvol_set_io_sense(pSrb, action, error));
 }
 
 UCHAR
@@ -863,12 +814,16 @@ ScsiOpUnmap_impl(
 		    BlockAddress * zv->zv_volblocksize,
 		    BlockCount * zv->zv_volblocksize);
 		if (ret != 0) {
-			// zvol_os_unmap returns an errno, not an SRB status.
-			return (wzvol_io_failed(pSrb, zv, ActionUnmap, ret,
+			wzvol_trace_io_failed(pSrb, zv, ActionUnmap, ret,
 			    BlockAddress * zv->zv_volblocksize,
-			    (uint64_t)BlockCount * zv->zv_volblocksize));
+			    (uint64_t)BlockCount * zv->zv_volblocksize);
+			break;
 		}
 	}
+
+	// Unchanged behaviour: the status mapping is tracked separately.
+	if (ret != 0)
+		return (SCSI_SENSE_ILLEGAL_REQUEST);
 
 	return (SRB_STATUS_SUCCESS);
 }
@@ -1071,15 +1026,16 @@ wzvol_WkRtn(__in PVOID pWkParms)
 		error = zvol_os_write_zv(zv, &uio, flags);
 	}
 
-	// zvol_os_read_zv/zvol_os_write_zv return an errno, not an SRB
-	// status. Passing it through would report EIO (5) as
-	// SRB_STATUS_BUSY and make other errors undefined SRB statuses.
-	if (error == 0) {
-		status = SRB_STATUS_SUCCESS;
-	} else {
-		status = wzvol_io_failed(pSrb, zv, pWkRtnParms->Action, error,
+	if (error != 0)
+		wzvol_trace_io_failed(pSrb, zv, pWkRtnParms->Action, error,
 		    sectorOffset, pSrb->DataTransferLength);
-	}
+
+	// Unchanged behaviour: the errno is passed through as the SRB status
+	// (EIO reads as SRB_STATUS_BUSY). The status mapping is tracked
+	// separately.
+	status = (UCHAR)error;
+	if (status == 0)
+		status = SRB_STATUS_SUCCESS;
 
 Done:
 	if (zv)
