@@ -539,6 +539,9 @@ zvol_os_validate_dev(zvol_state_t *zv)
 	ASSERT3U(minor(zv->zv_zso->zso_dev) & ZVOL_MINOR_MASK, ==, 0);
 }
 
+/* Failed I/O traces allowed per zvol per second, see wzvol_io_failed() */
+static unsigned int zvol_io_err_burst = 5;
+
 /*
  * Allocate memory for a new zvol_state_t and setup the required
  * request queue and generic disk structures for the block device.
@@ -562,6 +565,7 @@ zvol_os_alloc(dev_t dev, const char *name)
 	zv = kmem_zalloc(sizeof (zvol_state_t), KM_SLEEP);
 	zso = kmem_zalloc(sizeof (struct zvol_state_os), KM_SLEEP);
 	zv->zv_zso = zso;
+	zfs_ratelimit_init(&zso->zso_io_err_rl, &zvol_io_err_burst, 1);
 
 	list_link_init(&zv->zv_next);
 	mutex_init(&zv->zv_state_lock, NULL, MUTEX_DEFAULT, NULL);
@@ -613,6 +617,7 @@ zvol_os_free(zvol_state_t *zv)
 	mutex_destroy(&zv->zv_state_lock);
 	dataset_kstats_destroy(&zv->zv_kstat);
 
+	zfs_ratelimit_fini(&zv->zv_zso->zso_io_err_rl);
 	kmem_free(zv->zv_zso, sizeof (struct zvol_state_os));
 	kmem_free(zv, sizeof (zvol_state_t));
 }

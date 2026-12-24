@@ -21,6 +21,8 @@
 #ifndef _SYS_ZVOL_OS_h
 #define	_SYS_ZVOL_OS_h
 
+#include <sys/zfs_ratelimit.h>
+
 #ifdef  __cplusplus
 extern "C" {
 #endif
@@ -41,6 +43,9 @@ struct zvol_state_os {
 	uint8_t		zso_lun_id;
 	// for I/O drainage (see assign_targetid, clear_targetid)
 	void		*zso_target_context;
+	// rate limit for the failed I/O trace, see wzvol_io_failed()
+	zfs_ratelimit_t	zso_io_err_rl;
+	uint64_t	zso_io_err_suppressed;
 };
 
 extern int zvol_os_ioctl(dev_t, unsigned long, caddr_t,

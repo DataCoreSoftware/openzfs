@@ -739,6 +739,83 @@ ScsiOpUnmap(
 	return (status);
 }
 
+/*
+ * Complete a failed read, write or unmap with CHECK CONDITION and fixed
+ * format sense data. Without a SCSI status and sense data classpnp counts
+ * SRB_STATUS_ERROR as an unexplained device error and, after a few, turns
+ * off tagged queuing for the disk.
+ */
+static UCHAR
+wzvol_set_io_sense(PSCSI_REQUEST_BLOCK pSrb, int action, int error)
+{
+	PSENSE_DATA sense = (PSENSE_DATA)pSrb->SenseInfoBuffer;
+	UCHAR status = SRB_STATUS_ERROR;
+	UCHAR key, asc, ascq = 0;
+
+	switch (error) {
+	case EROFS:
+		key = SCSI_SENSE_DATA_PROTECT;
+		asc = SCSI_ADSENSE_WRITE_PROTECT;
+		break;
+	case ENOSPC:
+	case EDQUOT:
+		key = SCSI_SENSE_DATA_PROTECT;
+		asc = SCSI_ADSENSE_WRITE_PROTECT;
+		ascq = SCSI_SENSEQ_SPACE_ALLOC_FAILED_WRITE_PROTECT;
+		break;
+	default:
+		key = SCSI_SENSE_MEDIUM_ERROR;
+		asc = ActionRead == action ? SCSI_ADSENSE_UNRECOVERED_ERROR :
+		    SCSI_ADSENSE_WRITE_ERROR;
+		break;
+	}
+
+	pSrb->ScsiStatus = SCSISTAT_CHECK_CONDITION;
+	if (sense != NULL &&
+	    !(pSrb->SrbFlags & SRB_FLAGS_DISABLE_AUTOSENSE) &&
+	    pSrb->SenseInfoBufferLength >= sizeof (SENSE_DATA)) {
+		RtlZeroMemory(sense, sizeof (SENSE_DATA));
+		sense->ErrorCode = SCSI_SENSE_ERRORCODE_FIXED_CURRENT;
+		sense->SenseKey = key;
+		sense->AdditionalSenseLength = sizeof (SENSE_DATA) -
+		    RTL_SIZEOF_THROUGH_FIELD(SENSE_DATA, AdditionalSenseLength);
+		sense->AdditionalSenseCode = asc;
+		sense->AdditionalSenseCodeQualifier = ascq;
+		status |= SRB_STATUS_AUTOSENSE_VALID;
+	}
+
+	return (status);
+}
+
+/*
+ * Trace a failed read, write or unmap and return the SRB status for it.
+ * The trace is limited per zvol (zvol_io_err_burst per second), so that a
+ * failing pool under load cannot flood the trace session and overwrite the
+ * adapter and PnP history. The next trace reports how many were skipped.
+ */
+static UCHAR
+wzvol_io_failed(PSCSI_REQUEST_BLOCK pSrb, zvol_state_t *zv, int action,
+    int error, uint64_t offset, uint64_t length)
+{
+	struct zvol_state_os *zso = zv->zv_zso;
+
+	if (zfs_ratelimit(&zso->zso_io_err_rl)) {
+		uint64_t skipped = atomic_swap_64(&zso->zso_io_err_suppressed,
+		    0);
+		dprintf("%s:%d: %s failed for zvol %s, device %d:%d:%d, "
+		    "offset 0x%llX, length %llu, error %d (%llu earlier "
+		    "failures not traced)\n", __func__, __LINE__,
+		    ActionRead == action ? "read" :
+		    ActionWrite == action ? "write" : "unmap",
+		    zv->zv_name, pSrb->PathId, pSrb->TargetId, pSrb->Lun,
+		    offset, length, error, skipped);
+	} else {
+		atomic_inc_64(&zso->zso_io_err_suppressed);
+	}
+
+	return (wzvol_set_io_sense(pSrb, action, error));
+}
+
 UCHAR
 ScsiOpUnmap_impl(
 	__in pHW_HBA_EXT pHBAExt,
@@ -785,12 +862,13 @@ ScsiOpUnmap_impl(
 		ret = zvol_os_unmap(zv,
 		    BlockAddress * zv->zv_volblocksize,
 		    BlockCount * zv->zv_volblocksize);
-		if (ret != 0)
-			break;
+		if (ret != 0) {
+			// zvol_os_unmap returns an errno, not an SRB status.
+			return (wzvol_io_failed(pSrb, zv, ActionUnmap, ret,
+			    BlockAddress * zv->zv_volblocksize,
+			    (uint64_t)BlockCount * zv->zv_volblocksize));
+		}
 	}
-
-	if (ret != 0)
-		return (SCSI_SENSE_ILLEGAL_REQUEST);
 
 	return (SRB_STATUS_SUCCESS);
 }
@@ -999,12 +1077,8 @@ wzvol_WkRtn(__in PVOID pWkParms)
 	if (error == 0) {
 		status = SRB_STATUS_SUCCESS;
 	} else {
-		dprintf("%s:%d: %s failed for zvol %s, device %d:%d:%d, "
-		    "offset 0x%llX, length %u, error %d\n", __func__,
-		    __LINE__, ActionRead == pWkRtnParms->Action ? "read" :
-		    "write", zv->zv_name, pSrb->PathId, pSrb->TargetId,
-		    pSrb->Lun, sectorOffset, pSrb->DataTransferLength, error);
-		status = SRB_STATUS_ERROR;
+		status = wzvol_io_failed(pSrb, zv, pWkRtnParms->Action, error,
+		    sectorOffset, pSrb->DataTransferLength);
 	}
 
 Done:
